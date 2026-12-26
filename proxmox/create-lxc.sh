@@ -77,6 +77,34 @@ node_gb=$(awk '/MemTotal/{print int($4/1048576)}' /sys/devices/system/node/node"
 ok "Pinning to NUMA node $NODE: CPUs $cpus, ${node_gb} GB local RAM (host has $nodes nodes)"
 ((MEM_GB <= node_gb)) || warn "Container RAM (${MEM_GB} GB) is more than node $NODE's local RAM (${node_gb} GB): the overflow lands on the other socket and is slower. Model + cache under ~$((node_gb - 20)) GB stays local."
 
+# --- storage: --storage is a Proxmox storage ID (Datacenter > Storage), which is not always the ZFS pool name ---
+storage_ids() { pvesm status 2>/dev/null | awk 'NR>1{printf "%s%s(%s)", s, $1, $2; s=", "}'; }
+storage_content() { awk -v id="$1" '$1 ~ /:$/ {cur=$2} cur==id && $1=="content" {print $2}' /etc/pve/storage.cfg 2>/dev/null; }
+check_storage() { # $1 = content type the guest disk needs: rootdir (LXC) or images (VM)
+  local need="$1" sid have
+  if pvesm status --storage "$STORAGE" >/dev/null 2>&1; then
+    if ! pvesm status --content "$need" 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$STORAGE"; then
+      have="$(storage_content "$STORAGE")"
+      die "Storage '$STORAGE' exists but does not allow '$need' disks (content: ${have:-unknown}). Fix: pvesm set $STORAGE --content ${have:+$have,}$need"
+    fi
+    ok "Storage '$STORAGE' accepts $need disks"; return 0
+  fi
+  # Not a storage ID. Is it a ZFS pool (or dataset) that Proxmox knows under another ID, or not at all?
+  sid="$(awk -v p="$STORAGE" '$1=="zfspool:" {cur=$2} cur!="" && $1=="pool" && $2==p {print cur; exit}' /etc/pve/storage.cfg 2>/dev/null)"
+  [[ -n "$sid" ]] && die "ZFS pool '$STORAGE' is set up in Proxmox as storage ID '$sid'. Re-run with: --storage $sid"
+  if command -v zfs >/dev/null && zfs list -H -o name "$STORAGE" >/dev/null 2>&1; then
+    die "'$STORAGE' is a healthy ZFS pool/dataset, but it is not added as Proxmox storage, so Proxmox cannot put disks on it. Add it once:
+       pvesm add zfspool $STORAGE --pool $STORAGE --content images,rootdir --sparse 1
+     (or in the web UI: Datacenter > Storage > Add > ZFS), then re-run this script."
+  fi
+  die "No Proxmox storage called '$STORAGE'. Storage IDs on this host: $(storage_ids). Names are case-sensitive."
+}
+check_storage rootdir
+if [[ "$MODELS" == /var/lib/ai-models ]] && command -v zfs >/dev/null && zfs list -H -o name "$STORAGE" >/dev/null 2>&1; then
+  mp="$(zfs get -H -o value mountpoint "$STORAGE")"
+  warn "Models will go to $MODELS on the host root disk. To keep them on $STORAGE use: --models ${mp}/ai-models"
+fi
+
 # --- template ---------------------------------------------------------------------------------------------
 log "Finding the Arch Linux template"
 run pveam update >/dev/null

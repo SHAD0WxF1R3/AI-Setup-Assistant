@@ -51,6 +51,29 @@ run()  { if ((DRY)); then echo "     [dry-run] $*"; else "$@"; fi; }
 ((EUID == 0)) || die "Run as root on the Proxmox host."
 command -v qm >/dev/null || die "qm not found: this must run on the Proxmox host, not inside a guest."
 
+# --- storage: --storage is a Proxmox storage ID (Datacenter > Storage), which is not always the ZFS pool name ---
+storage_ids() { pvesm status 2>/dev/null | awk 'NR>1{printf "%s%s(%s)", s, $1, $2; s=", "}'; }
+storage_content() { awk -v id="$1" '$1 ~ /:$/ {cur=$2} cur==id && $1=="content" {print $2}' /etc/pve/storage.cfg 2>/dev/null; }
+check_storage() { # $1 = content type the guest disk needs: rootdir (LXC) or images (VM)
+  local need="$1" sid have
+  if pvesm status --storage "$STORAGE" >/dev/null 2>&1; then
+    if ! pvesm status --content "$need" 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$STORAGE"; then
+      have="$(storage_content "$STORAGE")"
+      die "Storage '$STORAGE' exists but does not allow '$need' disks (content: ${have:-unknown}). Fix: pvesm set $STORAGE --content ${have:+$have,}$need"
+    fi
+    ok "Storage '$STORAGE' accepts $need disks"; return 0
+  fi
+  # Not a storage ID. Is it a ZFS pool (or dataset) that Proxmox knows under another ID, or not at all?
+  sid="$(awk -v p="$STORAGE" '$1=="zfspool:" {cur=$2} cur!="" && $1=="pool" && $2==p {print cur; exit}' /etc/pve/storage.cfg 2>/dev/null)"
+  [[ -n "$sid" ]] && die "ZFS pool '$STORAGE' is set up in Proxmox as storage ID '$sid'. Re-run with: --storage $sid"
+  if command -v zfs >/dev/null && zfs list -H -o name "$STORAGE" >/dev/null 2>&1; then
+    die "'$STORAGE' is a healthy ZFS pool/dataset, but it is not added as Proxmox storage, so Proxmox cannot put disks on it. Add it once:
+       pvesm add zfspool $STORAGE --pool $STORAGE --content images,rootdir --sparse 1
+     (or in the web UI: Datacenter > Storage > Add > ZFS), then re-run this script."
+  fi
+  die "No Proxmox storage called '$STORAGE'. Storage IDs on this host: $(storage_ids). Names are case-sensitive."
+}
+
 # --- find the MI25 (Vega 10: 1002:686x / 687x) ------------------------------------------------------------
 find_gpu() {
   local d
@@ -115,7 +138,7 @@ ok "NUMA node $NODE: CPUs $cpus ($ncpu threads), ${node_gb} GB local RAM"
 ((MEM_GB <= node_gb)) || warn "${MEM_GB} GB is more than node $NODE's ${node_gb} GB: the rest comes from the other socket (memory policy is 'preferred', not 'bind', so it still starts)."
 
 # --- storage --------------------------------------------------------------------------------------------------------
-pvesm status --storage "$STORAGE" >/dev/null 2>&1 || die "Storage '$STORAGE' not found (see: pvesm status)."
+check_storage images
 snip_store="$(pvesm status --content snippets 2>/dev/null | awk 'NR>1{print $1; exit}')"
 [[ -n "$snip_store" ]] || die "No storage allows 'snippets' (needed for the first-boot setup). Enable it once: pvesm set local --content iso,vztmpl,backup,snippets"
 snip_dir="$(pvesm path "$snip_store:snippets/x" 2>/dev/null | sed 's#/x$##')"
