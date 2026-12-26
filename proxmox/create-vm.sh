@@ -3,7 +3,7 @@
 # The LXC script (create-lxc.sh) is lighter and shares the GPU more easily; use a VM when you want a full,
 # separate kernel (e.g. snapshots/migration, or stronger isolation for the agent).
 #
-#   ./create-vm.sh --user NAME --ssh-key ~/.ssh/id_ed25519.pub [--id 220] [--mem-gb 256] [--node auto|0|1]
+#   ./create-vm.sh --user NAME [--ssh-key ~/.ssh/id_ed25519.pub] [--password] [--id 220] [--mem-gb 256] [--node auto|0|1]
 #                  [--storage local-lvm] [--disk-gb 64] [--models-gb 500] [--bridge vmbr0]
 #                  [--gpu] [--bind-vfio] [--dry-run]
 #
@@ -11,7 +11,9 @@
 #   - q35 VM, CPU type "host" (keeps AVX-512 for llama.cpp), one virtual socket with the cores of ONE host NUMA node,
 #     vCPUs pinned to that node (--affinity) and memory preferred on it, ballooning off, starts on boot
 #   - Arch cloud image as the system disk (--disk-gb), plus a second disk (--models-gb) formatted and mounted at /srv/models
-#   - cloud-init: your user with your SSH key, DHCP, qemu-guest-agent and base tools installed on first boot
+#   - --password asks for a password (typed twice, not echoed); --password-file FILE reads it from the first line
+#     of a file instead. Needed for the console and sudo. Give --ssh-key, a password, or both.
+#   - cloud-init: your user with your SSH key and/or password, DHCP, qemu-guest-agent and base tools installed on first boot
 #   - --gpu: PCI passthrough of the MI25 (needs IOMMU on and the card bound to vfio-pci; see --bind-vfio)
 #   - --bind-vfio: writes the host config that reserves the MI25 for VMs (vfio-pci) and asks you to reboot.
 #     After that the card is no longer usable by containers on this host.
@@ -21,7 +23,7 @@
 # around this does not build on recent Proxmox kernels. If that bites, use create-lxc.sh --gpu instead.
 set -euo pipefail
 
-ID=220 MEM_GB=256 NODE=auto STORAGE=local-lvm DISK_GB=64 MODELS_GB=500 BRIDGE=vmbr0 USERNAME="" SSHKEY="" GPU=0 VFIO=0 DRY=0
+ID=220 MEM_GB=256 NODE=auto STORAGE=local-lvm DISK_GB=64 MODELS_GB=500 BRIDGE=vmbr0 USERNAME="" SSHKEY="" PASSWORD="" ASKPW=0 GPU=0 VFIO=0 DRY=0
 IMG_URL="https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2"
 while (($#)); do
   case "$1" in
@@ -34,6 +36,8 @@ while (($#)); do
     --bridge) BRIDGE="$2"; shift 2 ;;
     --user) USERNAME="$2"; shift 2 ;;
     --ssh-key) SSHKEY="$2"; shift 2 ;;
+    --password) ASKPW=1; shift ;;
+    --password-file) [[ -r "$2" ]] || { echo "cannot read $2" >&2; exit 1; }; PASSWORD="$(head -n1 "$2")"; shift 2 ;;
     --gpu) GPU=1; shift ;;
     --bind-vfio) VFIO=1; shift ;;
     --dry-run) DRY=1; shift ;;
@@ -113,8 +117,22 @@ fi
 qm status "$ID" >/dev/null 2>&1 && die "VM $ID already exists. Pick another --id."
 [[ -n "$USERNAME" ]] || die "--user is required: the Linux user to create in the VM (e.g. --user youruser)."
 [[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "--user must be a plain Linux user name"
-[[ -n "$SSHKEY" && -s "$SSHKEY" ]] || die "--ssh-key must point to a public key file (cloud images have no password login)."
-grep -q '^ssh-' "$SSHKEY" || grep -q '^ecdsa-' "$SSHKEY" || die "$SSHKEY does not look like a public key (use the .pub file)."
+if ((ASKPW)) && [[ -z "$PASSWORD" ]]; then
+  [[ -t 0 ]] || die "--password needs a terminal to ask on; use --password-file FILE instead."
+  read -r -s -p "Password for $USERNAME in the VM: " PASSWORD; echo
+  read -r -s -p "Again: " pw2; echo
+  [[ "$PASSWORD" == "$pw2" ]] || die "Passwords did not match."
+  unset pw2
+fi
+if [[ -n "$PASSWORD" ]]; then
+  ((${#PASSWORD} >= 8)) || die "Use a password of at least 8 characters."
+  [[ "$PASSWORD" != *$'\n'* ]] || die "The password cannot contain a newline."
+fi
+[[ -n "$SSHKEY" || -n "$PASSWORD" ]] || die "Give --ssh-key FILE.pub, --password, or both: cloud images have no default password."
+if [[ -n "$SSHKEY" ]]; then
+  [[ -s "$SSHKEY" ]] || die "--ssh-key $SSHKEY: file not found or empty."
+  grep -q '^ssh-' "$SSHKEY" || grep -q '^ecdsa-' "$SSHKEY" || die "$SSHKEY does not look like a public key (use the .pub file)."
+fi
 
 # --- memory -------------------------------------------------------------------------------------------------
 host_gb=$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)
@@ -169,6 +187,7 @@ vendor="$snip_dir/ai-vm-$ID.yaml"
 read -r -d '' VENDOR <<EOF || true
 #cloud-config
 package_update: true
+ssh_pwauth: $([[ -z "$SSHKEY" ]] && echo true || echo false)
 packages: [base-devel, git, sudo, curl, python, numactl, vulkan-tools, qemu-guest-agent, pciutils]
 disk_setup:
   /dev/sdb: {table_type: gpt, layout: true, overwrite: false}
@@ -196,7 +215,13 @@ run qm set "$ID" --scsi0 "${STORAGE}:0,import-from=${img},discard=on,iothread=1"
 run qm resize "$ID" scsi0 "${DISK_GB}G"
 run qm set "$ID" --scsi1 "${STORAGE}:${MODELS_GB},discard=on,iothread=1"
 run qm set "$ID" --ide2 "${STORAGE}:cloudinit" --boot order=scsi0
-run qm set "$ID" --ciuser "$USERNAME" --sshkeys "$SSHKEY" --ipconfig0 ip=dhcp --cicustom "vendor=${snip_store}:snippets/ai-vm-$ID.yaml"
+run qm set "$ID" --ciuser "$USERNAME" --ipconfig0 ip=dhcp --cicustom "vendor=${snip_store}:snippets/ai-vm-$ID.yaml"
+if [[ -n "$SSHKEY" ]]; then run qm set "$ID" --sshkeys "$SSHKEY"; fi
+if [[ -n "$PASSWORD" ]]; then  # Proxmox stores only a hash of it in the VM config
+  if ((DRY)); then echo "     [dry-run] qm set $ID --cipassword '********'"; else qm set "$ID" --cipassword "$PASSWORD" >/dev/null; fi
+  ok "Password set for $USERNAME (console, sudo$([[ -z "$SSHKEY" ]] && echo ', and SSH'))"
+fi
+PW_SET=""; [[ -z "$PASSWORD" ]] || PW_SET=1; unset PASSWORD
 if ((GPU)); then run qm set "$ID" --hostpci0 "${gpu_addr},pcie=1"; fi
 ok "VM $ID configured"
 
@@ -209,7 +234,9 @@ Next steps
   1. Wait 2-3 minutes for first boot, then find its address:   qm guest cmd $ID network-get-interfaces
   2. Copy the bundle in:   scp mi25-assistant.tar.gz $USERNAME@<vm-ip>:
   3. In the VM (ssh $USERNAME@<vm-ip>):
-       sudo passwd $USERNAME                      # the scripts call sudo, which asks for this
+EOF
+[[ -n "${PW_SET:-}" ]] || echo "       sudo passwd $USERNAME                      # no --password given: set one, the scripts call sudo"
+cat <<EOF
        tar xzf mi25-assistant.tar.gz && cd mi25-assistant
        echo 'MODEL_DIR="/srv/models"' >> config.local.env
 EOF

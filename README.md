@@ -366,6 +366,8 @@ On the Proxmox host, as root:
 
     ./proxmox/create-vm.sh --user youruser --ssh-key ~/.ssh/id_ed25519.pub --mem-gb 256 [--gpu] [--dry-run]
 
+Login: give --ssh-key, --password, or both. --password asks for it twice without echoing (or use --password-file FILE, first line). Proxmox stores only a hash of it. With a password and no key, SSH password login is turned on; with a key, SSH stays key-only and the password is for the console and sudo. There is no default password.
+
 Creates a q35 VM from Arch's official cloud image (checksum verified) with cloud-init: your user and SSH key, DHCP, qemu-guest-agent and base tools on first boot. CPU type "host" (keeps AVX-512), one socket's cores with the vCPUs pinned to that NUMA node and memory preferred on it, ballooning off, a 64 GB system disk plus a separate models disk (--models-gb, default 500) mounted at /srv/models. Needs a storage with "snippets" enabled (the script prints the one-line fix) and Proxmox 7.3+.
 
 GPU: without --gpu everything runs on the CPU (install with ./install-all.sh --container). For passthrough, first run `./proxmox/create-vm.sh --bind-vfio` once (reserves the MI25 for vfio-pci; checks IOMMU) and reboot the host, then create the VM with --gpu. In a VM the card belongs to the guest, so ./install-all.sh --power and the fan script run inside the VM.
