@@ -359,3 +359,15 @@ Creates an unprivileged Arch container with nesting (for Docker), no swap, 256 G
 
 huihui-ai's refusal-removed build of DeepSeek-V4-Flash-0731 (huihui-ai/Huihui-DeepSeek-V4-Flash-0731-abliterated-GGUF). Its file names are read from the repo when you switch: the first quant matching Q4_K, then Q4, Q2_K, Q2 (draft/DSpark files are skipped); split files are all fetched. Files go to MODEL_DIR/Huihui-DeepSeek-V4-Flash-0731-abliterated-GGUF/ (MODEL_SUBDIR). Same RAM/GPU handling as deepseek-v4-flash.
 Caveat: that repo's examples also target the ds4 (DwarfStar) engine. If mainline llama.cpp cannot load the file, the switch fails and your previous model is restored. The model has no safety tuning: keep Hermes approvals on and do not expose it beyond your LAN.
+
+## Part 21 - Proxmox VM (alternative to the LXC)
+
+On the Proxmox host, as root:
+
+    ./proxmox/create-vm.sh --user youruser --ssh-key ~/.ssh/id_ed25519.pub --mem-gb 256 [--gpu] [--dry-run]
+
+Creates a q35 VM from Arch's official cloud image (checksum verified) with cloud-init: your user and SSH key, DHCP, qemu-guest-agent and base tools on first boot. CPU type "host" (keeps AVX-512), one socket's cores with the vCPUs pinned to that NUMA node and memory preferred on it, ballooning off, a 64 GB system disk plus a separate models disk (--models-gb, default 500) mounted at /srv/models. Needs a storage with "snippets" enabled (the script prints the one-line fix) and Proxmox 7.3+.
+
+GPU: without --gpu everything runs on the CPU (install with ./install-all.sh --container). For passthrough, first run `./proxmox/create-vm.sh --bind-vfio` once (reserves the MI25 for vfio-pci; checks IOMMU) and reboot the host, then create the VM with --gpu. In a VM the card belongs to the guest, so ./install-all.sh --power and the fan script run inside the VM.
+Caveat: Vega cards have the AMD reset bug. The MI25 may work only on the first VM start after each host boot, and the vendor-reset workaround no longer builds on recent Proxmox kernels. If that happens, use the LXC (create-lxc.sh --gpu), where the host driver keeps the card.
+LXC or VM? LXC: less overhead, the GPU stays with the host and can be shared, simpler. VM: own kernel, snapshots and stronger isolation for an agent that runs commands. Both untested on real hardware.
