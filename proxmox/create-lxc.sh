@@ -89,6 +89,13 @@ check_storage() { # $1 = content type the guest disk needs: rootdir (LXC) or ima
     fi
     ok "Storage '$STORAGE' accepts $need disks"; return 0
   fi
+  # Defined in storage.cfg but not usable here: disabled, limited to other nodes, or not active.
+  if awk -v id="$STORAGE" '$1 ~ /:$/ && $2==id {f=1} END{exit !f}' /etc/pve/storage.cfg 2>/dev/null; then
+    local blk; blk="$(awk -v id="$STORAGE" '$1 ~ /:$/ {cur=$2} cur==id' /etc/pve/storage.cfg)"
+    die "Storage '$STORAGE' is defined but not available on this node ($(hostname)). Its settings:
+$(sed 's/^/       /' <<<"$blk")
+     Look for 'disable' or a 'nodes' list without this node (Datacenter > Storage > $STORAGE > Edit: Nodes / Enable), and check: pvesm status --storage $STORAGE"
+  fi
   # Not a storage ID. Is it a ZFS pool (or dataset) that Proxmox knows under another ID, or not at all?
   sid="$(awk -v p="$STORAGE" '$1=="zfspool:" {cur=$2} cur!="" && $1=="pool" && $2==p {print cur; exit}' /etc/pve/storage.cfg 2>/dev/null)"
   [[ -n "$sid" ]] && die "ZFS pool '$STORAGE' is set up in Proxmox as storage ID '$sid'. Re-run with: --storage $sid"
