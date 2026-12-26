@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Temperature-driven fan curve for a PWM fan plugged into the MI25's JST-PH fan header
+# (the header is only active under the WX 9100 VBIOS). Reads the card's own sensors via amdgpu hwmon.
+#
+#   mi25-fan-control            # run forever (what the systemd unit does)
+#   mi25-fan-control --once     # evaluate once, apply, exit
+#   mi25-fan-control --dry-run  # print what it would do, change nothing (no root needed)
+#
+# Environment:
+#   FAN_CURVE        "hotspot°C:fan%" points, e.g. "50:25 60:35 70:50 80:75 90:100"
+#   FAN_MIN_PCT      floor, because many fans stall below ~20% (default 20)
+#   FAN_INTERVAL     seconds between checks (default 2)
+#   FAN_DOWN_STEP    % to drop per interval when cooling (default 1): ramps UP instantly, DOWN slowly,
+#                    so the fan does not hunt up and down
+#   SYSFS_ROOT       for testing against a fake tree
+# Safety: if edge >= 85, hotspot >= 100, or memory >= 95 °C, or a sensor cannot be read, the fan goes to 100 %.
+# On exit it hands control back to the card's automatic mode.
+set -euo pipefail
+
+SYS="${SYSFS_ROOT:-/sys}"
+CURVE="${FAN_CURVE:-50:25 60:35 70:50 80:75 90:100}"
+MIN="${FAN_MIN_PCT:-20}"
+INTERVAL="${FAN_INTERVAL:-2}"
+DOWN="${FAN_DOWN_STEP:-1}"
+SAFE_EDGE=85 SAFE_JUNC=100 SAFE_MEM=95
+once=0 dry=0
+for a in "$@"; do
+  case "$a" in --once) once=1 ;; --dry-run) dry=1; once=1 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac
+done
+
+# --- locate the card's hwmon directory (Vega 10 = PCI device 0x686x/0x687x) ---------------
+hw=""
+for dev in "$SYS"/class/drm/card*/device; do
+  [[ "$(cat "$dev/vendor" 2>/dev/null)" == "0x1002" ]] || continue
+  [[ "$(cat "$dev/device" 2>/dev/null)" =~ ^0x68[67][0-9a-f]$ ]] || continue
+  for h in "$dev"/hwmon/hwmon*; do [[ -e "$h/pwm1" ]] && { hw="$h"; break 2; }; done
+done
+if [[ -z "$hw" ]]; then
+  echo "No Vega 10 hwmon with a pwm1 control found. The fan is probably not on the card's header, or the" >&2
+  echo "WX 9100 VBIOS is not active. Fans on a motherboard header need 'fancontrol' (lm_sensors) instead." >&2
+  exit 1
+fi
+pwm_max=255; [[ -r "$hw/pwm1_max" ]] && pwm_max="$(cat "$hw/pwm1_max")"
+
+# --- sensors (millidegrees) found by label, falling back to the usual numbering ---------------------
+sensor_file() { # sensor_file <label-regex> <fallback-n>
+  local f
+  for f in "$hw"/temp*_label; do
+    [[ -e "$f" ]] || continue
+    if grep -qiE "$1" "$f"; then echo "${f%_label}_input"; return; fi
+  done
+  [[ -e "$hw/temp$2_input" ]] && echo "$hw/temp$2_input" || true
+}
+F_EDGE="$(sensor_file '^edge' 1)"; F_JUNC="$(sensor_file 'junction|hotspot' 2)"; F_MEM="$(sensor_file '^mem' 3)"
+[[ -n "$F_EDGE" ]] || { echo "No edge temperature sensor found in $hw" >&2; exit 1; }
+rd() { local v; v="$(cat "$1" 2>/dev/null)" && [[ "$v" =~ ^[0-9]+$ ]] && echo $((v / 1000)); }
+
+interp() { # interp <temp>  -> fan % from CURVE
+  local t=$1 pt pp prev_t="" prev_p="" pair
+  for pair in $CURVE; do
+    pt="${pair%%:*}"; pp="${pair##*:}"
+    if ((t <= pt)); then
+      if [[ -z "$prev_t" ]]; then echo "$pp"; else echo $((prev_p + (pp - prev_p) * (t - prev_t) / (pt - prev_t))); fi
+      return
+    fi
+    prev_t=$pt; prev_p=$pp
+  done
+  echo "$prev_p"
+}
+
+set_pct() { # set_pct <percent>
+  local pwm=$(($1 * pwm_max / 100))
+  ((dry)) && return 0
+  echo "$pwm" >"$hw/pwm1"
+}
+
+restore() { ((dry)) || echo 2 >"$hw/pwm1_enable" 2>/dev/null || true; }
+trap restore EXIT
+trap 'exit 0' INT TERM
+if ((!dry)); then echo 1 >"$hw/pwm1_enable"; fi   # 1 = manual PWM
+
+cur=100 first=1 tick=0
+while :; do
+  edge="$(rd "$F_EDGE" || true)"
+  junc=""; [[ -n "$F_JUNC" ]] && junc="$(rd "$F_JUNC" || true)"
+  mem="";  [[ -n "$F_MEM" ]] && mem="$(rd "$F_MEM" || true)"
+
+  if [[ -z "$edge" ]]; then
+    target=100; why="sensor read failed: fail-safe"
+  elif ((edge >= SAFE_EDGE)) || { [[ -n "$junc" ]] && ((junc >= SAFE_JUNC)); } || { [[ -n "$mem" ]] && ((mem >= SAFE_MEM)); }; then
+    target=100; why="over safety limit"
+  else
+    ctrl="${junc:-$edge}"            # hotspot drives the curve; edge if there is no hotspot sensor
+    target="$(interp "$ctrl")"; why=""
+    ((target < MIN)) && target=$MIN
+    ((target > 100)) && target=100
+  fi
+
+  if ((target >= cur || first)); then cur=$target                       # up: immediately
+  else cur=$((cur - DOWN)); ((cur < target)) && cur=$target; fi         # down: slowly
+  first=0
+
+  set_pct "$cur"
+  if ((once || tick % 15 == 0)); then
+    echo "edge=${edge:-?}C hotspot=${junc:-?}C mem=${mem:-?}C -> fan ${cur}% (target ${target}%)${why:+ [$why]}$( ((dry)) && echo ' [dry-run]')"
+  fi
+  ((once)) && exit 0
+  tick=$((tick + 1)); sleep "$INTERVAL"
+done

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Usage: mi25-power-cap <watts>
+# Sets the amdgpu power cap on every MI25 (Vega 10, PCI 1002:6860-687f). Needs root.
+set -euo pipefail
+watts="${1:?usage: mi25-power-cap <watts>}"
+found=0
+for dev in /sys/class/drm/card*/device; do
+  [[ "$(cat "$dev/vendor" 2>/dev/null)" == "0x1002" && "$(cat "$dev/device" 2>/dev/null)" =~ ^0x68[67][0-9a-f]$ ]] || continue
+  for hw in "$dev"/hwmon/hwmon*; do
+    [[ -w "$hw/power1_cap" ]] || continue
+    max="$(cat "$hw/power1_cap_max")"
+    want=$((watts * 1000000))
+    ((want > max)) && want="$max"
+    echo "$want" >"$hw/power1_cap"
+    echo "MI25 at $dev: power cap set to $((want / 1000000)) W"
+    found=1
+  done
+done
+((found)) || { echo "No MI25 hwmon power1_cap found" >&2; exit 1; }
