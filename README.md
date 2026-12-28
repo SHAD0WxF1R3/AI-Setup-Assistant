@@ -373,3 +373,14 @@ Creates a q35 VM from Arch's official cloud image (checksum verified) with cloud
 GPU: without --gpu everything runs on the CPU (install with ./install-all.sh --container). For passthrough, first run `./proxmox/create-vm.sh --bind-vfio` once (reserves the MI25 for vfio-pci; checks IOMMU) and reboot the host, then create the VM with --gpu. In a VM the card belongs to the guest, so ./install-all.sh --power and the fan script run inside the VM.
 Caveat: Vega cards have the AMD reset bug. The MI25 may work only on the first VM start after each host boot, and the vendor-reset workaround no longer builds on recent Proxmox kernels. If that happens, use the LXC (create-lxc.sh --gpu), where the host driver keeps the card.
 LXC or VM? LXC: less overhead, the GPU stays with the host and can be shared, simpler. VM: own kernel, snapshots and stronger isolation for an agent that runs commands. Both untested on real hardware.
+
+## Part 22 - Two GPUs, both on Vulkan (MI25 + V100)
+
+    ./25-dual-gpu.sh setup --install-driver   # first time: installs the Volta driver (AUR nvidia-580xx-*), then reboot
+    ./25-dual-gpu.sh setup                    # detects both cards, splits layers by VRAM, rewrites the service, verifies
+    ./25-dual-gpu.sh setup --split 3,2        # give the faster V100 (listed first) more layers when the model has room
+    ./25-dual-gpu.sh status | off
+
+llama.cpp's Vulkan backend uses RADV for the MI25 and NVIDIA's Vulkan driver for the V100, and splits the model by layers (--device, --split-mode layer, --tensor-split). The cards take turns on each token, so the gain is VRAM (16 + 16 GB), not double speed. With GPU_VRAM_GB at 28 or more, 35-switch-model.sh first tries mid-size MoE models (qwen36-35b-a3b, inkling2-mini) with nothing offloaded to RAM, then falls back to the offload settings.
+V100 driver: NVIDIA's 580 series is the last that supports Volta; Arch's default 590+ packages ignore the card. --install-driver replaces them with nvidia-580xx-dkms and nvidia-580xx-utils via paru or yay, and removes vulkan-nouveau (it would show the V100 a second time). The 580 branch is a dead end long term.
+Fan and power scripts only manage the MI25; the V100 is passive too and needs its own airflow. Untested on real hardware.

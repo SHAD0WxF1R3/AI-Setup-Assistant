@@ -79,16 +79,21 @@ upsert_raw() { # single-quoted, so JSON quotes survive sourcing
   printf "%s='%s'\n" "$1" "$2" >>"$tmp"; cat "$tmp" >"$LOCAL"; rm -f "$tmp"
 }
 
-vram_line() { # used/total of the Vega 10 card, from sysfs
-  local d dev used total
+vram_line() { # used/total per card: Vega 10 from sysfs, NVIDIA from nvidia-smi
+  local d dev used total found=0
   for d in /sys/class/drm/card[0-9]*/device; do
     [[ -r "$d/vendor" && "$(cat "$d/vendor")" == 0x1002 ]] || continue
     dev="$(cat "$d/device" 2>/dev/null || true)"
     [[ "$dev" =~ ^0x68[67][0-9a-f]$ ]] || continue
     used="$(cat "$d/mem_info_vram_used" 2>/dev/null || echo 0)"; total="$(cat "$d/mem_info_vram_total" 2>/dev/null || echo 0)"
-    ((total > 0)) && printf 'VRAM in use: %d MiB of %d MiB (%d MiB free)\n' $((used >> 20)) $((total >> 20)) $(((total - used) >> 20))
-    return 0
+    ((total > 0)) && { printf 'VRAM MI25: %d MiB of %d MiB (%d MiB free)\n' $((used >> 20)) $((total >> 20)) $(((total - used) >> 20)); found=1; }
   done
+  if command -v nvidia-smi >/dev/null; then
+    nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null \
+      | while IFS=, read -r n u t; do printf 'VRAM %s: %d MiB of %d MiB (%d MiB free)\n' "${n# }" "$u" "$t" $((t - u)); done
+    found=1
+  fi
+  ((found)) || true
 }
 
 do_list() {
@@ -202,6 +207,8 @@ do_switch() {
 
   [[ -f "$LOCAL" ]] && cp "$LOCAL" "$LOCAL.premodel" || rm -f "$LOCAL.premodel"
   local old_ctx="$HERMES_CTX" kv moe combo extra tried=()
+  # With two cards (or one big one), mid-size MoE models fit in VRAM: try no offload first.
+  if [[ -n "${P_MOES[0]}" ]] && ((P_MINRAM < 100)) && (( ${GPU_VRAM_GB:-16} >= 28 )); then P_MOES=(none "${P_MOES[@]}"); fi
   for kv in "${kvs[@]}"; do for moe in "${P_MOES[@]}"; do tried+=("$kv|$moe"); done; done
   if [[ -n "${P_MOES[0]}" ]]; then
     if ! grep -q -- '--n-cpu-moe' <<<"$("$LLAMA_BIN" --help 2>&1 || true)"; then
@@ -219,7 +226,8 @@ do_switch() {
   local has_gpu=0; compgen -G "/dev/dri/renderD*" >/dev/null && has_gpu=1
   for combo in "${tried[@]}"; do
     kv="${combo%%|*}"; moe="${combo##*|}"; extra="$P_EXTRA"
-    if [[ "$moe" == cpu ]]; then extra="$extra -ngl 0 -t $thr -tb $thr -b 2048 -ub 512"            # no GPU, or GPU attempt failed
+    if [[ "$moe" == none ]]; then :                                                               # all on the GPU(s)
+    elif [[ "$moe" == cpu ]]; then extra="$extra -ngl 0 -t $thr -tb $thr -b 2048 -ub 512"            # no GPU, or GPU attempt failed
     elif [[ -n "$moe" ]]; then
       [[ "$moe" == 999 && $has_gpu == 0 ]] && continue                                             # no render node: skip straight to CPU-only
       if ((P_MINRAM >= 100)); then extra="$extra --n-cpu-moe $moe -t $thr -tb $thr -b 4096 -ub 4096"  # big batches let the GPU do prompt reading

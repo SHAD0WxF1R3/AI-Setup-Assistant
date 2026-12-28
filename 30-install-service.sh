@@ -49,6 +49,13 @@ if [[ -n "${CHAT_TEMPLATE_KWARGS:-}" ]]; then
   if grep -q -- '--chat-template-kwargs' <<<"$help_txt"; then tmpl_flags="--chat-template-kwargs '${CHAT_TEMPLATE_KWARGS}'"
   else warn "This llama.cpp build has no --chat-template-kwargs; update it (./80-update.sh apply llama)."; fi
 fi
+dev_flags=""
+if [[ -n "${GPU_DEVICES:-}" ]]; then
+  grep -q -- '--device' <<<"$help_txt" || die "This llama.cpp build has no --device; update it (./80-update.sh apply llama)."
+  dev_flags="--device ${GPU_DEVICES}"
+  [[ -n "${TENSOR_SPLIT:-}" ]] && dev_flags+=" --split-mode layer --tensor-split ${TENSOR_SPLIT}"
+  [[ -z "$VK_DEVICE" ]] || { warn "VK_DEVICE is ignored while GPU_DEVICES is set (it would renumber the devices)."; env_line=""; }
+fi
 mem_line=""
 if [[ -n "${SERVICE_MEMORY_MAX:-}" ]]; then mem_line="MemoryMax=${SERVICE_MEMORY_MAX}"; fi
 
@@ -69,7 +76,7 @@ ExecStart=${LLAMA_BIN} \\
   -m ${MODEL_PATH} \\
   --alias ${MODEL_ALIAS} \\
   --host ${LISTEN_HOST} --port ${PORT} \\
-  -c ${CTX_SIZE} -ngl ${GPU_LAYERS} -np ${np_n} ${slot_flags} \\
+  -c ${CTX_SIZE} -ngl ${GPU_LAYERS} -np ${np_n} ${slot_flags} ${dev_flags} \\
   --flash-attn on \\
   --cache-type-k ${KV_CACHE_TYPE} --cache-type-v ${KV_CACHE_TYPE} \\
   ${cache_flags} \\
