@@ -246,8 +246,14 @@ do_switch() {
   # and give the prompt cache 16 GB instead of 4.
   local ram_gb lock=""; ram_gb="$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)"
   if ((P_MINRAM < 100)) && [[ -n "${P_MOES[0]}" ]] && ((ram_gb >= 56)); then
-    lock="--mlock"; [[ "$P_CACHE" == 4096 ]] && P_CACHE=16384
-    ok "${ram_gb} GB RAM: weights locked in RAM (--mlock), prompt cache 16 GB"
+    # llama.cpp b10875 (Sep 2026) replaced --mlock/--no-mmap with --load-mode. "mlock" mode reads the weights into
+    # RAM without mmap and locks them, so only the CPU-side experts are held, not the GPU layers too.
+    local lhelp; lhelp="$("$LLAMA_BIN" --help 2>&1 || true)"
+    if grep -q -- '--load-mode' <<<"$lhelp"; then lock="--load-mode mlock"
+    elif grep -q -- '--mlock' <<<"$lhelp"; then lock="--mlock"
+    else lock=""; fi
+    [[ "$P_CACHE" == 4096 ]] && P_CACHE=16384
+    ok "${ram_gb} GB RAM: ${lock:+weights locked in RAM ($lock), }prompt cache 16 GB"
   fi
   for combo in "${tried[@]}"; do
     kv="${combo%%|*}"; moe="${combo##*|}"; extra="$P_EXTRA"

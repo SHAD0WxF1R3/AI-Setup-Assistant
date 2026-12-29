@@ -393,5 +393,5 @@ Youssofal's Qwen3.6-35B-A3B Abliterated (Heretic) Q4_K_M, ~21 GB; the exact file
 Changes for both Qwen3.6 profiles and Inkling 2 Mini on a 16 GB MI25:
 - RAM offload starts lower (Qwen3.6: experts of 18 layers in RAM, then 24, 30, 36, all; Inkling: 8, 12, 16, 20, all). The first setting that loads wins, so more experts stay on the GPU. These are estimates for 16 GB; a failed try just costs a restart.
 - Micro-batch 1024 (-ub) for faster prompt reading while experts live in RAM.
-- With 56 GB or more of RAM: --mlock (weights cannot be pushed out of RAM by Docker or file cache) and a 16 GB prompt cache instead of 4 GB. Below 56 GB the old 4 GB cap stays.
+- With 56 GB or more of RAM: weights locked in RAM (--load-mode mlock on llama.cpp builds from September 2026 on, which removed --mlock; --mlock on older builds) (weights cannot be pushed out of RAM by Docker or file cache) and a 16 GB prompt cache instead of 4 GB. Below 56 GB the old 4 GB cap stays.
 After switching, check speed with ./99-verify.sh and VRAM headroom in the switch output; if lots of VRAM is free, set a lower --n-cpu-moe in EXTRA_ARGS (config.local.env) and run ./30-install-service.sh.
