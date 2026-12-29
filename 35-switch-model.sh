@@ -119,32 +119,42 @@ do_list() {
 }
 
 resolve_shards() { # sets P_FILE (first part, relative to MODEL_DIR), SHARD_BYTES and SHARD_FILES from the Hugging Face file list
-  # P_SHARD: a folder holding one quant (all its .gguf parts are used). P_MATCH: space-separated patterns tried in order
-  # against the file names in the repo root; files then live in MODEL_DIR/<repo name>/ locally.
-  local json
-  json="$(curl -fsSL -m 60 "https://huggingface.co/api/models/${P_REPO}/tree/main/${P_SHARD}" 2>/dev/null)" \
-    || die "Could not list https://huggingface.co/${P_REPO}/tree/main/${P_SHARD} (renamed, removed or gated?). Browse the repo and set MODEL_REPO / MODEL_FILE yourself."
-  local out
-  out="$(P_MATCH="$P_MATCH" python3 -c '
+  # P_SHARD: a folder holding one quant (all its .gguf parts are used).
+  # P_MATCH: space-separated patterns tried in order against the file names in the repo root; if no root file matches,
+  #          a FOLDER whose name matches is used instead (many repos keep each quant in its own folder).
+  local json out folder="$P_SHARD" pats="$P_MATCH" pass
+  for pass in 1 2; do
+    json="$(curl -fsSL -m 60 "https://huggingface.co/api/models/${P_REPO}/tree/main/${folder}" 2>/dev/null)" \
+      || die "Could not list https://huggingface.co/${P_REPO}/tree/main/${folder} (renamed, removed or gated?). Browse the repo and set MODEL_REPO / MODEL_FILE yourself."
+    out="$(P_MATCH="$pats" python3 -c '
 import json,os,re,sys
-fs=[f for f in json.load(sys.stdin) if f.get("type")=="file" and f["path"].endswith(".gguf") and not re.search(r"mmproj|dspark|draft|mtp",f["path"],re.I)]
+items=json.load(sys.stdin)
+fs=[f for f in items if f.get("type")=="file" and f["path"].endswith(".gguf") and not re.search(r"mmproj|dspark|draft|mtp",os.path.basename(f["path"]),re.I)]
+dirs=[d["path"] for d in items if d.get("type")=="directory"]
 pats=os.environ.get("P_MATCH","").split()
+def m(p,name): return re.search(r"(^|[-_.])"+re.escape(p)+r"([-_.]|$)",name,re.I)
 if pats:
     for p in pats:
-        hit=[f for f in fs if re.search(r"(^|[-_.])"+re.escape(p)+r"([-_.]|$)",os.path.basename(f["path"]),re.I)]
+        hit=[f for f in fs if m(p,os.path.basename(f["path"]))]
         if hit:
-            # one quant only: the largest single file, or the parts of the largest split set
             groups={}
             for f in hit: groups.setdefault(re.sub(r"-\d{5}-of-\d{5}\.gguf$","",f["path"]),[]).append(f)
             fs=max(groups.values(),key=lambda g:sum(x.get("size",0) for x in g)); break
+        d=[x for x in dirs if m(p,os.path.basename(x))]
+        if d: print("DIR", sorted(d)[0]); sys.exit()
     else: fs=[]
 fs.sort(key=lambda f:f["path"])
 first=next((f["path"] for f in fs if "-00001-of-" in f["path"]), fs[0]["path"] if len(fs)==1 else "")
 print(first or "-", sum(f.get("size",0) for f in fs), *[f["path"] for f in fs])' <<<"$json")"
+    if [[ "$out" == DIR\ * && $pass == 1 ]]; then folder="${out#DIR }"; pats=""; continue; fi
+    break
+  done
+  [[ "$out" != DIR\ * ]] || die "Folder ${folder} in ${P_REPO} holds no usable .gguf file."
   read -r P_FILE SHARD_BYTES SHARD_FILES <<<"$out"
-  [[ -n "$P_FILE" && "$P_FILE" != "-" ]] || die "No usable .gguf file found in ${P_REPO}/${P_SHARD} (looked for: ${P_MATCH:-any})."
+  [[ -n "$P_FILE" && "$P_FILE" != "-" ]] || die "No usable .gguf file found in ${P_REPO}/${folder} (looked for: ${P_MATCH:-any}). A folder with several unrelated .gguf files needs MODEL_FILE set by hand."
   P_SUBDIR=""
-  if [[ -n "$P_MATCH" ]]; then P_SUBDIR="${P_REPO##*/}"; fi   # root-level files: keep them in their own folder locally
+  # Root-level files get their own local folder; files inside a repo folder already carry that folder in their path.
+  if [[ -n "$P_MATCH" && "$P_FILE" != */* ]]; then P_SUBDIR="${P_REPO##*/}"; fi
   return 0
 }
 
