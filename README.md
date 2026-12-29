@@ -384,3 +384,14 @@ LXC or VM? LXC: less overhead, the GPU stays with the host and can be shared, si
 llama.cpp's Vulkan backend uses RADV for the MI25 and NVIDIA's Vulkan driver for the V100, and splits the model by layers (--device, --split-mode layer, --tensor-split). The cards take turns on each token, so the gain is VRAM (16 + 16 GB), not double speed. With GPU_VRAM_GB at 28 or more, 35-switch-model.sh first tries mid-size MoE models (qwen36-35b-a3b, inkling2-mini) with nothing offloaded to RAM, then falls back to the offload settings.
 V100 driver: NVIDIA's 580 series is the last that supports Volta; Arch's default 590+ packages ignore the card. --install-driver replaces them with nvidia-580xx-dkms and nvidia-580xx-utils via paru or yay, and removes vulkan-nouveau (it would show the V100 a second time). The 580 branch is a dead end long term.
 Fan and power scripts only manage the MI25; the V100 is passive too and needs its own airflow. Untested on real hardware.
+
+## Part 23 - qwen36-35b-a3b-abliterated, and tuning for 64 GB of RAM
+
+    ./35-switch-model.sh qwen36-35b-a3b-abliterated
+
+Youssofal's Qwen3.6-35B-A3B Abliterated (Heretic) Q4_K_M, ~21 GB; the exact file name is read from the repo. Same settings as qwen36-35b-a3b. No safety tuning: keep Hermes approvals on, no --yolo, LAN only.
+Changes for both Qwen3.6 profiles and Inkling 2 Mini on a 16 GB MI25:
+- RAM offload starts lower (Qwen3.6: experts of 18 layers in RAM, then 24, 30, 36, all; Inkling: 8, 12, 16, 20, all). The first setting that loads wins, so more experts stay on the GPU. These are estimates for 16 GB; a failed try just costs a restart.
+- Micro-batch 1024 (-ub) for faster prompt reading while experts live in RAM.
+- With 56 GB or more of RAM: --mlock (weights cannot be pushed out of RAM by Docker or file cache) and a 16 GB prompt cache instead of 4 GB. Below 56 GB the old 4 GB cap stays.
+After switching, check speed with ./99-verify.sh and VRAM headroom in the switch output; if lots of VRAM is free, set a lower --n-cpu-moe in EXTRA_ARGS (config.local.env) and run ./30-install-service.sh.

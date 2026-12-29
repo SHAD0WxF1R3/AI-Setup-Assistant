@@ -10,6 +10,7 @@
 #   ./35-switch-model.sh deepseek-v4-flash-abliterated (huihui-ai refusal-removed 0731 build; picks its largest Q4 file, else Q2)
 #   ./35-switch-model.sh qwen35-397b       (397B MoE, 17B active, UD-Q3_K_XL ~170 GiB; qwen35-397b-q4: UD-Q4_K_S ~217 GiB)
 #   ./35-switch-model.sh inkling2-mini     (26B looped MoE, 3.4B active; experts partly in RAM; text only)
+#   ./35-switch-model.sh qwen36-35b-a3b-abliterated (same model, refusals removed)
 #   ./35-switch-model.sh qwen36-35b-a3b    (35B MoE: experts live in system RAM, the rest on the GPU; needs ~32 GB RAM)
 #
 # What it does: checks the download exists on Hugging Face and that the disk has room, writes the new model settings to
@@ -40,15 +41,22 @@ profile() { # sets P_REPO P_FILE P_CTX P_KVS(array: tried in order) P_EXTRA P_NO
     qwen3-8b)
       P_REPO="unsloth/Qwen3-8B-GGUF"; P_FILE="Qwen3-8B-Q4_K_M.gguf"; P_CTX=65536; P_KVS=(q8_0); P_EXTRA="$yarn"; P_ROOM=1
       P_NOTE="The original model from the first install. ~5 GB." ;;
-    qwen36-35b-a3b)
-      P_REPO="unsloth/Qwen3.6-35B-A3B-GGUF"; P_FILE="Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"; P_CTX=65536; P_KVS=(q8_0 q4_0); P_ROOM=0
-      P_MOES=(30 36 99); P_CACHE=4096
+    qwen36-35b-a3b|qwen36-35b-a3b-abliterated)
+      P_CTX=65536; P_KVS=(q8_0 q4_0); P_ROOM=0
+      P_MOES=(18 24 30 36 99); P_CACHE=4096
       P_EXTRA="--temp 0.6 --top-p 0.95 --top-k 20 --min-p 0"
-      P_NOTE="Qwen3.6 35B MoE (~3B active). File is 22 GB: --n-cpu-moe keeps the expert weights of that many layers in system RAM (tries 30, then 36, then 99 = all), the rest runs on the GPU. Needs ~32 GB RAM; prompt cache capped at 4 GB. Slower than the 14B at reading prompts; check tok/s with ./99-verify.sh. Sampling is the coding/thinking recommendation." ;;
+      if [[ "$1" == qwen36-35b-a3b-abliterated ]]; then
+        P_REPO="Youssofal/Qwen3.6-35B-A3B-Abliterated-Heretic-GGUF"; P_MATCH="Q4_K_M Q4_K_S"
+        P_NOTE="Qwen3.6 35B MoE, abliterated (Heretic: refusals removed), Q4_K_M (~21 GB; file name read from the repo). No safety tuning: keep Hermes approvals on, no --yolo, LAN only."
+      else
+        P_REPO="unsloth/Qwen3.6-35B-A3B-GGUF"; P_FILE="Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+        P_NOTE="Qwen3.6 35B MoE (~3B active), unsloth UD-Q4_K_M (22 GB)."
+      fi
+      P_NOTE="$P_NOTE --n-cpu-moe keeps the experts of N layers in RAM, the rest on the GPU: tries 18, 24, 30, 36, then all (lower N = faster, more VRAM). With 56+ GB RAM the weights are locked in RAM and the prompt cache is 16 GB; with less, 4 GB. Sampling: Qwen's coding/thinking recommendation." ;;
     inkling2-mini)
       P_REPO="ggml-org/Inkling-2-Mini-GGUF"; P_FILE="Inkling-2-Mini-IQ4_NL.gguf"; P_CTX=65536; P_KVS=(q8_0 q4_0); P_ROOM=0
-      P_MOES=(14 20 99); P_CACHE=4096; P_TMPL='{"reasoning_effort":"medium"}'; P_EXTRA=""
-      P_NOTE="Thinking Machines Inkling 2 Mini: 26.4B total, 3.4B active, looped MoE (middle layers run 3x, each pass has its own KV). IQ4_NL 17.6 GB (older quant type than NVFP4, safer on Vulkan). --n-cpu-moe tries 14, 20, then all. Text only (no mmproj loaded). Reasoning effort set to medium (default is high: slower); change it in CHAT_TEMPLATE_KWARGS or per request. Vendor warns it can take destructive actions: keep Hermes approvals on, no --yolo." ;;
+      P_MOES=(8 12 16 20 99); P_CACHE=4096; P_TMPL='{"reasoning_effort":"medium"}'; P_EXTRA=""
+      P_NOTE="Thinking Machines Inkling 2 Mini: 26.4B total, 3.4B active, looped MoE (middle layers run 3x, each pass has its own KV). IQ4_NL 17.6 GB (older quant type than NVFP4, safer on Vulkan). --n-cpu-moe tries 8, 12, 16, 20, then all. Text only (no mmproj loaded). Reasoning effort set to medium (default is high: slower); change it in CHAT_TEMPLATE_KWARGS or per request. Vendor warns it can take destructive actions: keep Hermes approvals on, no --yolo." ;;
     deepseek-v4-flash)
       P_REPO="unsloth/DeepSeek-V4-Flash-0731-GGUF"; P_SHARD="UD-Q4_K_XL"; P_CTX=65536; P_KVS=(q8_0 q4_0); P_ROOM=1
       P_MOES=(999 cpu); P_CACHE=16384; P_MINRAM=180; P_EXTRA=""
@@ -65,7 +73,7 @@ profile() { # sets P_REPO P_FILE P_CTX P_KVS(array: tried in order) P_EXTRA P_NO
     *) return 1 ;;
   esac
 }
-PROFILES=(gpt-oss-20b qwen3-14b qwen3-14b-heretic qwen3-14b-huihui qwen3-8b qwen36-35b-a3b inkling2-mini deepseek-v4-flash deepseek-v4-flash-abliterated qwen35-397b qwen35-397b-q4)
+PROFILES=(gpt-oss-20b qwen3-14b qwen3-14b-heretic qwen3-14b-huihui qwen3-8b qwen36-35b-a3b qwen36-35b-a3b-abliterated inkling2-mini deepseek-v4-flash deepseek-v4-flash-abliterated qwen35-397b qwen35-397b-q4)
 
 upsert_local() { # upsert_local KEY VALUE
   local tmp; tmp="$(mktemp)"; touch "$LOCAL"
@@ -224,6 +232,13 @@ do_switch() {
   local thr tpc; tpc="$(lscpu 2>/dev/null | awk -F: '/^Thread\(s\) per core/{gsub(/ /,"",$2); print $2}')"
   [[ "$tpc" =~ ^[1-9]$ ]] || tpc=1; thr=$(( $(nproc) / tpc )); ((thr >= 2)) || thr="$(nproc)"
   local has_gpu=0; compgen -G "/dev/dri/renderD*" >/dev/null && has_gpu=1
+  # Plenty of RAM (56+ GB): lock the weights so Docker/page-cache pressure cannot evict experts mid-run,
+  # and give the prompt cache 16 GB instead of 4.
+  local ram_gb lock=""; ram_gb="$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)"
+  if ((P_MINRAM < 100)) && [[ -n "${P_MOES[0]}" ]] && ((ram_gb >= 56)); then
+    lock="--mlock"; [[ "$P_CACHE" == 4096 ]] && P_CACHE=16384
+    ok "${ram_gb} GB RAM: weights locked in RAM (--mlock), prompt cache 16 GB"
+  fi
   for combo in "${tried[@]}"; do
     kv="${combo%%|*}"; moe="${combo##*|}"; extra="$P_EXTRA"
     if [[ "$moe" == none ]]; then :                                                               # all on the GPU(s)
@@ -231,7 +246,7 @@ do_switch() {
     elif [[ -n "$moe" ]]; then
       [[ "$moe" == 999 && $has_gpu == 0 ]] && continue                                             # no render node: skip straight to CPU-only
       if ((P_MINRAM >= 100)); then extra="$extra --n-cpu-moe $moe -t $thr -tb $thr -b 4096 -ub 4096"  # big batches let the GPU do prompt reading
-      else extra="$extra --n-cpu-moe $moe -t $thr -tb $thr -b 2048"; fi
+      else extra="$extra --n-cpu-moe $moe -t $thr -tb $thr -b 2048 -ub 1024 $lock"; fi   # bigger micro-batches: faster prompt reading with experts in RAM
     fi
     log "Trying ${name} with KV cache ${kv}${moe:+, experts: $moe}, pool ${pool} tokens (Hermes ${ctx}), ${SLOTS:-1} slot(s)"
     upsert_local MODEL_REPO "$P_REPO"; upsert_local MODEL_FILE "$P_FILE"
@@ -266,6 +281,6 @@ DONE
 
 case "${1:-list}" in
   list) do_list ;;
-  -h|--help) sed -n '2,18p' "$0" ;;
+  -h|--help) sed -n '2,19p' "$0" ;;
   *) do_switch "$@" ;;
 esac
